@@ -597,8 +597,8 @@ class ForkMergeTests(Base):
         self.assertTrue(self.d.w.job(key)['assessment'])
         config = read(self.root / 'preferences.json')
         disc = Path(config['data_roles']['discovery_root'])
-        self.assertEqual(disc.parent, self.root.parent)
-        self.assertNotEqual(disc, self.root)
+        self.assertEqual(disc.parent, self.root.parent.resolve())
+        self.assertNotEqual(disc, self.root.resolve())
         import sqlite3
         from contextlib import closing
         with closing(sqlite3.connect(disc / 'candidates.sqlite3')) as db:
