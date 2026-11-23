@@ -3,6 +3,10 @@
   "timezone": "Asia/Shanghai",
   "resume_root": "",
   "evidence_index": "",
+  "data_roles": {
+    "live_root": "",
+    "discovery_root": ""
+  },
   "profile": {
     "name": "",
     "graduation": "",

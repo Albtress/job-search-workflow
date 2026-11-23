@@ -1,9 +1,12 @@
-"""Export application snapshots; no network and no credential access."""
+"""Export application snapshots; no network and no credential access.
+
+投递台账CSV导出：含薪资例外依据列（授权原文/记录日期/岗位键），例外放行全程可审计。
+"""
 import csv,json,sqlite3
 from contextlib import closing
 from pathlib import Path
 
-FIELDS=('公司名称','岗位名称','公告薪资','工作地点','投递日期','岗位链接','投递方式','收件邮箱','状态','已发送副本','备注')
+FIELDS=('公司名称','岗位名称','公告薪资','工作地点','投递日期','岗位链接','投递方式','收件邮箱','状态','已发送副本','备注','薪资例外依据')
 
 def salary_text(pay):
     if pay.get('fixed_monthly') is not None:return str(pay['fixed_monthly'])+'元/月（固定）'
@@ -23,7 +26,9 @@ def records(root):
         p=json.loads(row['payload']);copy_file=root/'outbox'/row['plan']/'已发送副本.json'
         copy=json.loads(copy_file.read_text(encoding='utf-8')) if copy_file.exists() else {}
         state={'smtp_accepted':'SMTP已接受，HR阅读未确认','web_confirmed':'官网已确认提交','pending':'处理中，禁止重试','unknown':'结果未知，禁止重试','not_sent':'未发送成功','blocked':'待人工处理','filled_not_submitted':'已填写，尚未提交'}.get(row['state'],row['state'])
-        result.append(dict(zip(FIELDS,(p['company'],p['role'],salary_text(p.get('salary',{})),p.get('location_note') or p['city'],row['created'][:10],p['source_url'],p['channel'],p['specification'].get('recipient',''),state,copy.get('status','未确认'),'相关岗位仅表达意向：'+'、'.join(p.get('related_roles',[])) if p.get('related_roles') else ''))))
+        exc=p.get('salary_exception')
+        exc_text=(str(exc.get('policy',''))+'（记录'+str(exc.get('recorded_at',''))[:10]+'；岗位'+p['job']+'）') if isinstance(exc,dict) else ''
+        result.append(dict(zip(FIELDS,(p['company'],p['role'],salary_text(p.get('salary',{})),p.get('location_note') or p['city'],row['created'][:10],p['source_url'],p['channel'],p['specification'].get('recipient',''),state,copy.get('status','未确认'),'相关岗位仅表达意向：'+'、'.join(p.get('related_roles',[])) if p.get('related_roles') else '',exc_text))))
     return result
 
 def export_csv(root,target):

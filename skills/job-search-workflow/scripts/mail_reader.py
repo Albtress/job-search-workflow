@@ -1,4 +1,11 @@
-"""Read-only QQ/Foxmail IMAP, sharing the local DPAPI SMTP credential."""
+"""Read-only IMAP inbox access against the user-confirmed endpoint (G3).
+
+Code-level semantics that configuration cannot relax: implicit TLS with
+certificate + hostname verification (port 993 only), INBOX opened readonly,
+BODY.PEEK fetches that never change \\Seen flags. The connection endpoint comes
+from the separately stored user confirmation, never from job content or model
+output; the credential must be bound to the confirmed endpoints for this account.
+"""
 import argparse
 from contextlib import contextmanager
 from email import policy
@@ -8,10 +15,13 @@ import json
 from pathlib import Path
 import re
 import ssl
+import sys
 
-from mail_transport import load_secret
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mail_transport import load_secret  # noqa: E402
+import runtime_config as rc  # noqa: E402
 
-from workflow import DEFAULT_ROOT
+DEFAULT_ROOT = rc.DEFAULT_ROOT
 MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 
 
@@ -32,16 +42,24 @@ def clean(value):
 
 @contextmanager
 def open_inbox(root, factory=None):
-    settings = json.loads((Path(root) / 'preferences.json').read_text(encoding='utf-8-sig'))
+    root = Path(root)
+    settings = json.loads((root / 'preferences.json').read_text(encoding='utf-8-sig'))
     account = settings['submission_channels']['email']
-    imap = account.get('imap', {})
-    host, port = imap.get('host', 'imap.qq.com'), int(imap.get('port', 993))
-    # This adapter is calibrated for this account and service only.
-    if not imap.get('enabled',False) or not host or not account['sender'] or not 1 <= port <= 65535:
-        raise MailReadError('unexpected_account_or_server')
+    # Fail-closed before any credential use or network action: the endpoint must
+    # be user-confirmed, consistent with the business account, and the credential
+    # must be bound to that exact (host, username).
+    try:
+        confirmed = rc.imap_endpoint(root, account)
+    except rc.ConfigError as exc:
+        raise MailReadError(str(exc)) from None
+    host, port = confirmed['host'], confirmed['port']
     client = None
     try:
-        secret = load_secret(Path(root) / 'private/smtp-auth.dpapi')
+        try:
+            secret = load_secret(root / 'private/smtp-auth.dpapi', host,
+                                 confirmed['username'], protocol='imap')
+        except (ValueError, OSError) as exc:
+            raise MailReadError('credential_unavailable_or_unbound') from None
         client = (factory or imaplib.IMAP4_SSL)(
             host, port, ssl_context=ssl.create_default_context(), timeout=30)
         require_ok(client.login(account['sender'], secret))

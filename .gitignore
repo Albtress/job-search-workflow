@@ -24,3 +24,10 @@ resumes/
 *.png
 *.jpg
 *.zip
+
+# Generated local state and distribution output.
+workflow-data*/
+discovery/
+cron-state.json
+cron.lock
+evidence.json

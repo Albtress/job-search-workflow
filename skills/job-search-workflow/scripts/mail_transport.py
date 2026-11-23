@@ -2,19 +2,31 @@
 
 This module never retries, logs credentials, or infers final delivery from SMTP acceptance.
 The optional transport_factory is an in-process test seam, not a CLI setting.
+Credentials are bound to the username plus both confirmed SMTP/IMAP hosts
+recorded during interactive setup; endpoint changes require re-confirmation
+and re-saved credentials (G3).
+Credential storage uses Windows current-user DPAPI: the mail branch is Windows-only.
+TLS certificate and hostname verification stay code-level (ssl.create_default_context).
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import ctypes
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import formatdate
+import ipaddress
+import json
 import os
 from pathlib import Path
 import re
 import smtplib
 import ssl
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runtime_config  # noqa: E402
 
 
 _SECRET_MAGIC = b'JOBWF-DPAPI-USER-v1\x00'
@@ -238,20 +250,74 @@ def _dpapi(data: bytes, protect: bool) -> bytes:
         kernel.LocalFree(ctypes.cast(output.pbData, ctypes.c_void_p))
 
 
-def save_secret(path: Path, secret: str) -> None:
-    """Exclusively create a current-user DPAPI file, never plaintext or overwrite."""
-    _header(secret, 'authorization code')
-    data = _SECRET_MAGIC + _dpapi(secret.encode('utf-8'), protect=True)
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _mail_host(value, label):
+    value = _header(value, label)
+    if '%' not in value:
+        try:
+            ipaddress.ip_address(value)
+            return value
+        except ValueError:
+            pass
+    hostname = value.removesuffix('.')
+    label_pattern = r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    if len(hostname) > 253 or not all(re.fullmatch(label_pattern, part) for part in hostname.split('.')):
+        raise ValueError(f'{label} must be a valid host name or IP address')
+    return value
+
+
+def mail_endpoints(smtp_host, imap_host, username):
+    username = _mailbox(username, 'credential username')
+    return {
+        'confirmed': True,
+        'smtp': {'host': _mail_host(smtp_host, 'SMTP host'), 'port': 465, 'username': username},
+        'imap': {'host': _mail_host(imap_host, 'IMAP host'), 'port': 993, 'username': username},
+    }
+
+
+def _write_private_file(path, data, rollback):
     with path.open('xb') as out:
+        rollback.callback(path.unlink, missing_ok=True)
         out.write(data)
         out.flush()
         os.fsync(out.fileno())
 
 
-def load_secret(path: Path) -> str:
-    data = Path(path).read_bytes()
+def save_secret(path: Path, secret: str, smtp_host: str, imap_host: str, username: str,
+                *, confirm: bool = False) -> None:
+    """Save a new bound DPAPI credential and optionally confirm its endpoints."""
+    _header(secret, 'authorization code')
+    endpoints = mail_endpoints(smtp_host, imap_host, username)
+    path = Path(path)
+    meta = path.with_suffix(path.suffix + '.endpoint.json')
+    confirmation_path = path.with_name('mail-endpoint.json')
+    if path.exists() or meta.exists() or (confirm and confirmation_path.exists()):
+        raise ValueError('credential or endpoint configuration already exists; '
+                         'endpoint changes require explicit re-setup')
+    protected = _SECRET_MAGIC + _dpapi(secret.encode('utf-8'), protect=True)
+    binding = {'smtp_host': smtp_host, 'imap_host': imap_host, 'username': username}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as rollback:
+        _write_private_file(path, protected, rollback)
+        _write_private_file(meta, json.dumps(binding, indent=1).encode('utf-8'), rollback)
+        if confirm:
+            _write_private_file(confirmation_path, json.dumps(endpoints, indent=2).encode('utf-8'), rollback)
+        rollback.pop_all()
+
+
+def load_secret(path: Path, host: str = None, username: str = None,
+                protocol: str = 'smtp') -> str:
+    """Decrypt a credential; when an endpoint is given, verify the binding FIRST.
+
+    Mail callers must pass the confirmed (host, username) and the protocol in
+    use; a mismatch or a missing binding is refused before any decryption or
+    network use.
+    """
+    path = Path(path)
+    if host is not None or username is not None:
+        if host is None or username is None:
+            raise ValueError('host and username must be provided together')
+        runtime_config.check_credential_binding(path, host, username, protocol)
+    data = path.read_bytes()
     if not data.startswith(_SECRET_MAGIC) or len(data) <= len(_SECRET_MAGIC):
         raise ValueError('not a workflow current-user DPAPI secret file')
     raw = _dpapi(data[len(_SECRET_MAGIC):], protect=False)

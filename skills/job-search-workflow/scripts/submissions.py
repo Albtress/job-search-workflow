@@ -1,4 +1,10 @@
-"""官网/邮箱投递执行器。prepare仅本地；execute必须有具体计划授权和已通过的岗位/成品。"""
+"""官网/邮箱投递执行器（公开版）。prepare仅本地；execute必须有具体计划授权和已通过的岗位/成品。
+
+语义基线：薪资未公布常设授权例外（screening留痕核验）、逐计划--allow-review例外授权、
+archive/report子命令、截止日核验、同公司同邮箱当日去重、执行后result.json+CSV。
+邮件端点须先经交互式setup-mail确认（private/mail-endpoint.json）；凭据在保存时绑定
+已确认端点对，prepare/reserve/execute逐层核验，端点变化后旧计划与旧凭据一律拒用。
+"""
 import argparse
 import json
 import os
@@ -11,6 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from workflow import Workflow, DEFAULT_ROOT, day, now, dumps, sha, file_sha, need, read, city_name
+import runtime_config as rc
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS delivery_plans (
@@ -55,37 +62,45 @@ class Delivery:
     def screening_errors(self, row):
         a = json.loads(row['assessment']) if row['assessment'] else {}
         errors = []
-        if self.w.prefs['search'].get('setup_confirmed') is not True: errors.append('请先确认求职条件')
         if a.get('decision') != 'recommend': errors.append('岗位尚未通过完整评估')
         if a.get('jd_hash') != row['jd_hash']: errors.append('评估不属于当前JD')
         if a.get('profile_hash') != sha(dumps(self.w.prefs['profile']).encode()): errors.append('个人条件变化后须重评')
-        index = Path(self.w.prefs['evidence_index'])
+        index = self.w.evidence_index_path()
         if not index.is_file() or a.get('source_index_sha256') != file_sha(index): errors.append('素材更新后须重评')
         try:
             age = datetime.fromisoformat(now()) - datetime.fromisoformat(a['assessed_at'])
             if age > timedelta(hours=self.w.prefs['execution']['assessment_max_age_hours']): errors.append('评估过期')
         except (KeyError, ValueError): errors.append('缺少有效核验时间')
         body = json.loads(row['body'])
-        if body.get('deadline'):
-            try:
-                if datetime.fromisoformat(str(body['deadline'])[:10]).date() < datetime.fromisoformat(now()).date(): errors.append('已超过招聘截止日期')
-            except ValueError: errors.append('招聘截止日期需核实')
+        # 截止日与薪资闸门改用Workflow共用helper，
+        # 与BOSS入口同一套规则；过期岗位不能被任何例外放行。
+        deadline_err = self.w.deadline_error(body)
+        if deadline_err: errors.append(deadline_err)
         if city_name(body['city']) not in [city_name(x) for x in self.w.prefs['search'].get('allowed_cities', [])]: errors.append('不在当前找岗城市范围')
-        pay = self.w.salary_screen(body)['status']
-        if pay not in ('posted_meets_floor','fixed_meets_floor','not_configured'): errors.append('工资门槛尚未确认')
+        salary_err = self.w.salary_gate_error(row['key'], body, a)
+        if salary_err: errors.append(salary_err)
         if any(r.get('status') != 'met' for r in a.get('hard_requirements', [])) or not a.get('hard_requirements'): errors.append('任职硬条件仍有缺口/未知')
         return errors
 
     def prepare(self, key, channel, specification):
         need(channel in ('email','web'), '仅支持email/web')
         row, body, binding = self.materials(key)
+        assessment = json.loads(row['assessment']) if row['assessment'] else {}
+        # payload携带公告薪资/地点说明/相关岗位（供CSV），例外依据随计划留痕。
         payload = {'job':key,'company':body['company'],'role':body['role'],'city':body['city'],
                    'jd_hash':row['jd_hash'],'pdf':binding['pdf'],'pdf_sha256':file_sha(binding['pdf']),
                    'binding_hash':sha(row['binding'].encode()),'source_url':body['source_url'],
-                   'channel':channel,'salary':body.get('salary',{}),'location_note':body.get('location_note',''),'related_roles':specification.get('related_roles',[]),'specification':specification}
+                   'channel':channel,'salary':body.get('salary',{}),'location_note':body.get('location_note',''),
+                   'related_roles':specification.get('related_roles',[]),
+                   'salary_exception':assessment.get('salary_exception'),'specification':specification}
         if channel == 'email':
             from mail_transport import build_message
             settings = self.w.prefs['submission_channels']['email']
+            # 端点未确认（或确认后业务配置被改动）时连本地草稿都不准备，fail-closed。
+            confirmed = rc.load_mail_confirmation(self.root)['smtp']
+            need({k: settings[k] for k in ('host', 'port', 'sender')} ==
+                 {'host': confirmed['host'], 'port': confirmed['port'], 'sender': confirmed['username']},
+                 '邮件服务器/发件人与已确认端点不一致，须重新运行setup-mail')
             need(specification.get('recipient_source_url'), '收件邮箱必须保留招聘方公布的来源页')
             specification['sender'] = settings['sender']
             specification.pop('message_id', None)
@@ -103,7 +118,7 @@ class Delivery:
             for field in specification.get('fields', []):
                 need(field.get('kind','fill') in ('fill','select'), '声明/协议/验证码不自动勾选或填写')
                 need(field.get('source_id') and field.get('selector') and isinstance(field.get('value'),str), '字段必须有真实素材出处、定位和已确认值')
-                index=read(self.w.prefs['evidence_index'])
+                index=read(self.w.evidence_index_path())
                 need(field['source_id'] in {x['id'] for x in index['items']}, '网申字段的素材ID不存在')
             need(specification.get('upload_selector'), '缺少简历上传框')
         plan_id = uuid.uuid4().hex[:16]
@@ -128,6 +143,8 @@ class Delivery:
     def authorize(self, plan_id, note, allow_review=False):
         p = self.plan(plan_id)
         need(isinstance(note,str) and len(note.strip()) >= 8, '须记录用户对具体岗位、收件人/站点及附件的实际授权')
+        # --allow-review为逐计划显式例外授权，仅放行可例外错误集，
+        # 且要求评估为review、无明确不符硬条件、有可信相关性判断与≥2项真实任务依据。
         row=self.w.job(p['job']);assessment=json.loads(row['assessment']) if row['assessment'] else {}
         waivers=[]
         if allow_review:
@@ -146,6 +163,7 @@ class Delivery:
         return {'plan_id':plan_id,'state':'authorization_recorded','external_actions':0}
 
     def open_run(self):
+        self.w.reload_prefs()   # 执行边界读取最新磁盘配置
         need(self.w.prefs['execution'].get('mode') == 'official_and_email', '真实官网/邮箱投递未启用；当前只准备本地计划')
         limits = self.w.prefs['execution']
         for k in ('max_per_run','max_per_day','max_runs_per_day'):
@@ -163,6 +181,7 @@ class Delivery:
             self.db.rollback();raise
 
     def reserve(self, plan_id, run_id):
+        self.w.reload_prefs()   # 发送前以最新磁盘配置核验模式/渠道/策略/常设授权
         self.db.execute('BEGIN IMMEDIATE')
         try:
             need(self.w.prefs['execution'].get('mode') == 'official_and_email','未启用真实官网/邮箱投递')
@@ -172,22 +191,33 @@ class Delivery:
             auth=json.loads(p['authorization']);need(auth['payload_hash']==sha(p['payload'].encode()),'授权后计划发生变化')
             need(p['policy_hash']==self.policy_hash(),'筛选条件或额度变化，须重新准备计划')
             errors=self.screening_errors(row)
+            # 例外授权仅豁免授权时记录的错误集；评估此后变更即失效，须重新核对授权。
             if auth.get('review_waivers'):
                 need(auth.get('assessment_hash')==sha((row['assessment'] or '').encode()),'例外授权后的评估已变更，须重新核对授权')
                 errors=[e for e in errors if e not in auth['review_waivers']]
             need(not errors,'；'.join(errors))
+            # 计划内薪资例外依据必须与当前有效依据同版本（授权指纹＋岗位键）；
+            # 授权版本变化后须重新prepare并authorize，不静默改写已签署payload_hash的计划。
+            p_exc = payload.get('salary_exception')
+            if p_exc:
+                cur_exc = (json.loads(row['assessment']) if row['assessment'] else {}).get('salary_exception')
+                need(isinstance(cur_exc, dict) and cur_exc.get('authorization_sha256') == p_exc.get('authorization_sha256')
+                     and cur_exc.get('job_key') == p_exc.get('job_key') == p['job'],
+                     '计划薪资例外依据与当前有效依据不一致，须重新准备并授权计划')
             need(payload['jd_hash']==row['jd_hash'] and payload['binding_hash']==sha(row['binding'].encode()),'岗位或简历版本已更新')
             need(file_sha(payload['pdf'])==payload['pdf_sha256'],'PDF与准备时不同')
             if p['channel']=='email':
                 need(file_sha(self.root/'outbox'/plan_id/'application.eml')==payload['draft_sha256'],'EML草稿已变化，须重新准备授权')
                 settings=self.w.prefs['submission_channels']['email']
                 need(payload['smtp_transport']=={k:settings[k] for k in ('host','port','sender')},'邮件服务器/发件人变化，须重新准备')
+                rc.check_plan_endpoint(payload['smtp_transport'], self.root)   # 还须与用户已确认端点一致；端点变化后旧计划拒发
             run=self.db.execute('SELECT * FROM runs WHERE id=?',(run_id,)).fetchone()
             need(run and run['day']==day() and not run['halted'] and run['policy_hash']==self.policy_hash(),'执行轮次失效或停止')
             need(not self.db.execute("SELECT 1 FROM delivery_attempts WHERE state IN ('pending','unknown','blocked','filled_not_submitted') LIMIT 1").fetchone(),'有结果不明或待处理的投递，禁止继续')
             need(not self.db.execute("SELECT 1 FROM attempts WHERE state IN ('pending','unknown','blocked') LIMIT 1").fetchone(),'有旧通道结果待核实')
             need(not self.db.execute('SELECT 1 FROM delivery_attempts WHERE identity=? OR job=?',(p['identity'],p['job'])).fetchone(),'该岗位已有投递尝试，不自动重复')
             need(not self.db.execute('SELECT 1 FROM attempts WHERE identity=? OR job=?',(p['identity'],p['job'])).fetchone(),'旧通道已尝试，不跨渠道重复投递')
+            # 同公司同招聘邮箱当日已有投递时先停下核对，避免重复发送。
             if p['channel']=='email':
                 previous=self.db.execute('SELECT p.payload FROM delivery_attempts a JOIN delivery_plans p ON p.id=a.plan WHERE a.day=?',(day(),)).fetchall()
                 for item in previous:
@@ -222,6 +252,7 @@ class Delivery:
         return {'attempt_id':attempt,**result}
 
     def execute(self, plan_id, run, fill_only=False):
+        self.w.reload_prefs()   # 执行入口先读最新配置，缺失/损坏即停止
         p=self.plan(plan_id);payload=json.loads(p['payload'])
         need(not fill_only or p['channel']=='web','fill-only仅适用于官网，邮箱请先查看本地EML草稿')
         need(p['authorization'], '该具体计划尚无发送授权')
@@ -232,7 +263,10 @@ class Delivery:
             from email.parser import BytesParser
             from email.policy import SMTP
             settings=self.w.prefs['submission_channels']['email']
-            secret=load_secret(self.root/'private/smtp-auth.dpapi')
+            confirmed=rc.load_mail_confirmation(self.root)['smtp']
+            need({k:settings[k] for k in ('host','port','sender')}=={'host':confirmed['host'],'port':confirmed['port'],'sender':confirmed['username']},'邮件配置与已确认端点不一致，须重新运行setup-mail')
+            # 凭据绑定核验先于解密：端点对不上就拒绝，绝不先解密再找用途。
+            secret=load_secret(self.root/'private/smtp-auth.dpapi',confirmed['host'],confirmed['username'],protocol='smtp')
             draft=self.root/'outbox'/plan_id/'application.eml'
             need(file_sha(draft)==payload['draft_sha256'],'EML草稿已变化')
             message=BytesParser(policy=SMTP).parsebytes(draft.read_bytes())
@@ -267,6 +301,7 @@ class Delivery:
             except Exception as exc:
                 finished['sent_copy'] = {'status':'copy_unconfirmed','error_type':type(exc).__name__,
                                          'smtp_resent':False}
+        # 执行结果落盘result.json并导出CSV台账；本地报告失败不影响已记录的发送结果。
         try:
             folder=self.root/'outbox'/plan_id
             (folder/'result.json').write_text(json.dumps({'recorded_at':now(),**finished},ensure_ascii=False,indent=2),encoding='utf-8')
@@ -293,10 +328,36 @@ class Delivery:
         return {'execution_mode':self.w.prefs['execution'].get('mode'),
                 'email_sender':channels.get('email',{}).get('sender'),
                 'email_credential_present':(self.root/'private/smtp-auth.dpapi').is_file(),
+                'mail_endpoint_confirmed':(self.root/'private/mail-endpoint.json').is_file(),
                 'web_live_sites_verified':channels.get('web',{}).get('verified_live_sites',[]),
                 'prepared_plans':self.db.execute('SELECT COUNT(*) FROM delivery_plans').fetchone()[0],
                 'results':dict(self.db.execute('SELECT state,COUNT(*) FROM delivery_attempts GROUP BY state').fetchall()),
                 'today_attempts':self.db.execute('SELECT COUNT(*) FROM delivery_attempts WHERE day=?',(day(),)).fetchone()[0]}
+
+
+def setup_mail(root, settings):
+    from getpass import getpass
+    from mail_transport import mail_endpoints, save_secret
+
+    need(sys.platform == 'win32', 'setup-mail 需要 Windows 当前用户的 DPAPI')
+    need(sys.stdin.isatty(), 'setup-mail 只在本机交互终端运行')
+    private = root / 'private'
+    secret_path = private / 'smtp-auth.dpapi'
+    config_paths = (private / 'mail-endpoint.json', secret_path, secret_path.with_suffix('.dpapi.endpoint.json'))
+    need(not any(path.exists() for path in config_paths),
+         '端点确认或凭据已存在；更换端点须先由用户移除旧确认、凭据及其端点绑定，再运行 setup-mail')
+    imap = settings.get('imap', {})
+    need(settings.get('port') == 465, 'SMTP 端口须为 465（隐式 TLS）')
+    need(imap.get('port', 993) == 993, 'IMAP 端口须为 993（隐式 TLS）')
+    smtp_host, imap_host, sender = settings.get('host'), imap.get('host'), settings.get('sender')
+    endpoints = mail_endpoints(smtp_host, imap_host, sender)
+    print('请核对邮件服务商的官方端点和发件账号。')
+    print(json.dumps({'smtp': endpoints['smtp'], 'imap': endpoints['imap']}, ensure_ascii=False, indent=2))
+    need(input('确认以上端点无误？输入 yes 继续：').strip().lower() == 'yes', '未确认端点，已取消')
+    code = getpass('邮箱 SMTP/IMAP 授权码（服务商生成，输入不回显）：').strip()
+    need(8 <= len(code) <= 64 and code.isascii() and not any(c.isspace() for c in code), '授权码格式无效')
+    save_secret(secret_path, code, smtp_host, imap_host, sender, confirm=True)
+    return {'endpoint': 'confirmed', 'credential': 'saved_encrypted_for_current_windows_user', 'secret_printed': False}
 
 
 def main():
@@ -331,13 +392,7 @@ def main():
         elif a.command=='resolve':out=d.finish(a.attempt,read(a.file))
         elif a.command=='login-web':out=d.login_web(a.plan)
         elif a.command=='status':out=d.status()
-        else:
-            from getpass import getpass
-            from mail_transport import save_secret
-            need(sys.stdin.isatty(),'授权码只在本机交互终端输入，不从管道或聊天接收')
-            code=getpass('QQ邮箱16位SMTP授权码（不回显，不是QQ密码）：').strip()
-            need(len(code)==16 and code.isascii() and code.isalnum(),'授权码格式无效')
-            save_secret(d.root/'private/smtp-auth.dpapi',code);out={'credential':'saved_encrypted_for_current_windows_user','secret_printed':False}
+        elif a.command=='setup-mail':out=setup_mail(d.root,d.w.prefs['submission_channels']['email'])
         print(json.dumps(out,ensure_ascii=False,indent=2));return 0
     except (ValueError,OSError,KeyError,sqlite3.Error,subprocess.SubprocessError) as exc:
         print(json.dumps({'error':str(exc)},ensure_ascii=False),file=sys.stderr);return 1

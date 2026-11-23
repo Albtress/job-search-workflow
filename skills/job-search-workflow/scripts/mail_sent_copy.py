@@ -1,20 +1,29 @@
-"""Save an SMTP-accepted application to this account's Sent folder, without resending."""
+"""Save an SMTP-accepted application to this account's Sent folder, without resending.
+
+The IMAP endpoint comes from the user-confirmed configuration (G3), the
+credential must be bound to the confirmed endpoints for this account, and the
+Sent-copy write is fully separated from the SMTP send path. The optional
+factory is an in-process test seam, not a CLI setting.
+"""
 import hashlib
 import imaplib
 import json
 import re
 import sqlite3
 import ssl
+import sys
 from contextlib import closing
 from datetime import datetime
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 
-from mail_transport import load_secret
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mail_transport import load_secret  # noqa: E402
+import runtime_config as rc  # noqa: E402
 
 
-def save_sent_copy(root, plan_id):
+def save_sent_copy(root, plan_id, factory=None):
     if not isinstance(plan_id,str) or not re.fullmatch(r'[a-f0-9]{16}',plan_id):
         raise ValueError('invalid_plan_id')
     root = Path(root)
@@ -25,6 +34,8 @@ def save_sent_copy(root, plan_id):
     client = None
     append_started = False
     try:
+        if not (root / 'workflow.sqlite3').is_file():
+            raise ValueError('ledger_database_missing')
         with closing(sqlite3.connect(root / 'workflow.sqlite3')) as db:
             db.row_factory = sqlite3.Row
             row = db.execute('SELECT p.payload,a.state,a.result,a.created FROM delivery_plans p '
@@ -52,11 +63,15 @@ def save_sent_copy(root, plan_id):
         mailbox.encode('ascii')
         target='"'+mailbox+'"'
         state['mailbox']=mailbox
-        if not imap.get('enabled',False) or not account['sender'] or not imap['host'] or not 1 <= int(imap['port']) <= 65535:
-            raise ValueError('unexpected_account_or_server')
+        # G3: endpoint from the user confirmation, credential bound to it;
+        # ConfigError is a ValueError, so any failure here stays not_saved
+        # with zero network actions.
+        confirmed = rc.imap_endpoint(root, account)
         state.update(message_id=spec['message_id'], recipient=spec['recipient'])
-        client = imaplib.IMAP4_SSL(imap['host'], imap['port'], ssl_context=ssl.create_default_context(), timeout=30)
-        secret = load_secret(root / 'private/smtp-auth.dpapi')
+        secret = load_secret(root / 'private/smtp-auth.dpapi', confirmed['host'],
+                             confirmed['username'], protocol='imap')
+        client = (factory or imaplib.IMAP4_SSL)(confirmed['host'], confirmed['port'],
+                                                ssl_context=ssl.create_default_context(), timeout=30)
         client.login(account['sender'], secret)
         del secret
 

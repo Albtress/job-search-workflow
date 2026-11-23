@@ -1,47 +1,28 @@
-# Job Search Workflow Skill
+# Job Search Workflow
 
-一个用于Codex的中文求职工作流Skill：根据真实经历筛选岗位、定制简历、准备并执行获授权的投递，再把结果整理成可记录的表格。默认只查找、评估和准备材料。
+面向个人求职的本地工作流。把核实过的岗位、评估、简历版本、投递和反馈放进可查的 SQLite 账本。默认从本地 JSON 导入岗位，支持手动运行一个 offerio.work 公开岗位适配器。高校就业网和企业官网线索可以手动导入。
 
-## 能力
+- **发现与初筛。** 候选岗位去重、过期清扫、硬条件筛选与评估缓存。待评分队列由使用者或宿主处理。
+- **评估与投递。** 按本人确认的素材评估岗位，绑定当前 JD 对应的已审阅 PDF，逐计划确认，记录发送结果。
+- **投递结果。** 对本地回信记录生成分类建议，人工核对后记入正式账本。校准建议经用户确认才生效。
 
-- 从企业、高校和官方来源核对专业、学历、届别、地点与薪资口径。
-- 用确认素材匹配核心职责，区分直接经验、可迁移基础和缺口；按岗位选材，核验简历一页、文字和渲染。
-- 本地SQLite账本绑定JD、附件与授权，限制配额、重复和未知结果后的重发。
-- Windows DPAPI保存授权码，SMTP_SSL发送单收件人邮件，IMAP另存并核验已发送副本。
-- 导出公司、岗位、公告薪资、地点、投递日期、链接、方式及状态的CSV。
+从[快速开始](docs/quickstart.md)运行一遍，再按[配置说明](skills/job-search-workflow/references/preferences.md)填入本人的求职范围和素材。
 
-## 安装与开始
+## 兼容性
 
-把`skills/job-search-workflow`复制到自己的Codex skills目录，例如`~/.codex/skills/job-search-workflow`，保留scripts、references与assets。也可让宿主skill-installer按仓库子路径安装。同名已存在时先保留个人版本，不直接覆盖。
+| 功能 | 环境 |
+| --- | --- |
+| 导入、台账、迁移、发现、结果记录、CSV | Python 3.11，标准库、SQLite、JSON。手动运行或由能执行 shell 的 Agent 调用。 |
+| Skill 自动加载 | 依赖宿主对 [SKILL.md](skills/job-search-workflow/SKILL.md) 的支持。CLI 可独立运行。 |
+| LLM 评分 | 由宿主通过 Python 为 `triage.batch_triage(..., scorer=...)` 提供评分器。硬筛和缓存命中可离线完成，需要新评分而未提供评分器时会报错。 |
+| 简历 | 使用自备 PDF 和本地 manifest。安装 [requirements.txt](requirements.txt) 中的 pypdf 读取 PDF 页数和正文。本版与简历制作流程解耦。 |
+| 邮件 | Windows 和当前用户的 DPAPI 凭据。用 `submissions.py setup-mail` 在本机交互终端确认端点，SMTP 465、IMAP 993 使用 TLS。收件箱只读，读取邮件使用 BODY.PEEK。 |
+| 网页执行 | 实验性入口，需用户配置 Node.js 与 Playwright，并在目标网页上核验。 |
 
-在自己的Python 3.10+虚拟环境中安装requirements.txt。入口为[SKILL.md](skills/job-search-workflow/SKILL.md)，配置与命令见[使用说明](skills/job-search-workflow/references/commands.md)。
+配置目录保存 `preferences.json`，常规安装下也是正式账本目录。发现管线的候选库、锁、快照和待评分队列只写入另设的发现工作区。把发现副本中的已晋升岗位合并到正式账本时，通过 `bridge_to_live.py` 并保留该批次的人工确认。
 
-首次可以对Codex说：
+见[命令表](skills/job-search-workflow/references/commands.md)及[免责声明](DISCLAIMER.md)。采用 [MIT 许可](LICENSE)。
 
-> 使用 $job-search-workflow，先读取我已有的简历和求职条件，核对后找约10个岗位。这次只筛选，不投递。
+## 复现发行包
 
-随后准备某岗简历或在明确批次内投递。真实档案、简历、邮件、凭据和账本放在仓库外；仓库示例均为虚构。
-
-## 当前支持范围
-
-| 能力 | 状态 |
-|---|---|
-| 队列、评估、哈希绑定、报表 | 首版实现；自动测试不联网 |
-| 邮箱执行 | Windows；QQ/Foxmail配置有使用经验，公开测试用假传输层 |
-| 已发送副本 | IMAP追加与正文/附件核验；失败不重发申请 |
-| 简历排版 | 调用宿主文档/PDF能力或现有工具，不附真实模板 |
-| 官网网申 | 实验适配器，逐站观察授权验证，无通用ATS承诺 |
-| 收信跟进 | 只读列头/正文，不自动回复HR |
-| 定时投递 | 宿主另行配置，本项目不安装后台任务 |
-
-SMTP接受、已发送副本和HR阅读是不同状态。未知结果停止后续动作；待确认项可经具体例外授权，明确不符不能放行。
-
-## 验证
-
-```text
-python -m unittest discover -s tests -v
-```
-
-测试使用临时目录、虚构岗位与假邮箱，不读取个人数据或发邮件。发布前运行skill-creator的quick_validate.py，并检查待提交源码没有个人信息或运行数据。
-
-MIT License。限制和改进见[流程检查](docs/workflow-review.md)。
+在发行根运行 `python -B build_release.py job-search-workflow-v0.1.zip`。ZIP 只包含 `MANIFEST` 明列的源文件、文档与离线测试。文本的 CRLF 换行在构建时统一为 LF。
