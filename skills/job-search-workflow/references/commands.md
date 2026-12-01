@@ -11,6 +11,7 @@
 | 单次公开抓取 | `offerio_scraper.py --db PATH`。可选查询、城市、页数及发现工作区内的快照路径。 |
 | 手工线索入发现库 | `intake.py --root CONFIG_DIR --db PATH --format FORMAT --source-label LABEL --input PATH`，格式为 `csv`、`json` 或 `text`。也可用 `--stdin`。 |
 | 公司口碑与面经 | `company_intel.py --root CONFIG_DIR --db PATH` 后接 `migrate`、`import`、`fetch-feed`、`list`、`summary` 或 `export-md`。 |
+| 面试准备包 | `interview_prep.py --root CONFIG_DIR --job-id JOB_ID`，也可用 `--candidate-key KEY --discovery-db PATH`。 |
 | 发现管线 | `discovery_cron.py --mode discovery_only --root CONFIG_DIR --db PATH`。未配置发现源时只运行 Offerio。显式选择可加 `--sources offerio,greenhouse_ats,json_feed`。 |
 | 待评分与晋升 | `triage.py --db PATH` 输出筛选结果。新评分需宿主通过 Python 传入评分器。经核对的选项交 `promote.py --db PATH --selections FILE`。 |
 | 合并已晋升岗位 | `bridge_to_live.py --db PATH --allow-live --note NOTE`。NOTE 为该批的用户确认原文。 |
@@ -57,6 +58,18 @@ python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --d
 - `fetch-feed` 接收免登录 HTTPS JSON 数组、RSS 或 Atom。RSS 和 Atom 需指定 `--company`。显式 `--source` 优先，其次是 JSON 条目的来源。来源缺省时，JSON 为 `other`，RSS 和 Atom 为 `rss`。可信度由最终来源和命令行决定。社区来源只能使用 `unverified_community`，其他来源默认 `public_news` 或采用显式的 `--trust-level`。拉取先检查 `robots.txt`，XML 禁止 DTD。示例地址需替换为已确认的公开 feed。
 - 导入和成功拉取在发现根的 `discovery/` 保存原始输入及运行摘要，可用 `--snapshot-dir` 指定其他发现根内目录。`import --dry-run` 仅解析和生成快照。`fetch-feed --dry-run` 执行门禁校验、解析和快照落盘，不写入数据库。重复情报按来源与规范化链接更新，缺少链接时用公司、分类、标题和正文计算去重键。
 - `list`、`summary`、`export-md` 都使用只读连接。可用 `--role` 筛岗位线索，摘要和 Markdown 卡附待核实提示。成功的 JSON 写到标准输出并返回 `0`，配置或门禁拦截写到标准错误并返回 `2`，其他失败写到标准错误并返回 `1`。
+
+## 面试准备包
+
+```powershell
+python skills/job-search-workflow/scripts/interview_prep.py --root CONFIG_DIR --job-id official:example --discovery-db candidates.sqlite3 --role 质量控制 --output prep/面试准备.md
+python skills/job-search-workflow/scripts/interview_prep.py --root CONFIG_DIR --candidate-key manual_official:example --discovery-db candidates.sqlite3
+```
+
+- 正式岗位来自配置的 `live_root/workflow.sqlite3`，包含已记录的投递和确认事件。候选入口只读发现库，以候选 `content_hash` 标记 JD 口径；已关联正式岗位的候选也需通过正式入口核对投递状态。
+- 正式入口可省略 `--discovery-db`。未提供时 `intel_status` 为 `not_requested`，未迁移情报表时为 `missing_table`，查询完成时为 `available`。可用 `--role` 筛选公司情报。
+- 正式入口只核对 `resume_root` 内的绑定 PDF。摘要返回 `verified`、`mismatch`、`missing` 或 `unbound`。素材索引使用配置的 `evidence_index`，相对路径以配置目录为准。当前仍标记为 `usable: true` 的素材才会展开原文。
+- 省略 `--output` 时只输出 JSON。指定时使用发现根内的新 Markdown 路径，发现库和输出的相对路径均以发现根为基准。命令全程只读账本。退出码 `0` 输出 JSON 到标准输出，`2` 为配置或护栏拦截，`1` 为目标不存在或其他失败，错误 JSON 写到标准错误。
 
 ## 简历绑定
 

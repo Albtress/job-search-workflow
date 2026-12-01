@@ -23,6 +23,7 @@ skills/job-search-workflow/scripts/candidate_store.py
 skills/job-search-workflow/scripts/company_intel.py
 skills/job-search-workflow/scripts/discovery_cron.py
 skills/job-search-workflow/scripts/intake.py
+skills/job-search-workflow/scripts/interview_prep.py
 skills/job-search-workflow/scripts/mail_reader.py
 skills/job-search-workflow/scripts/mail_sent_copy.py
 skills/job-search-workflow/scripts/mail_transport.py
@@ -43,6 +44,7 @@ tests/test_candidate_store.py
 tests/test_company_intel.py
 tests/test_cron_outcomes.py
 tests/test_intake.py
+tests/test_interview_prep.py
 tests/test_mail_public.py
 tests/test_multi_source_discovery.py
 tests/test_offerio_scraper.py

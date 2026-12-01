@@ -436,26 +436,24 @@ def _fetch_feed(args, db_path, roles, fetch):
     return summary
 
 
-def _list_intel(args, db_path):
+def _query_intel(db, company='', role='', category=None, source=None):
     filters, parameters = [], []
-    for field, value in (('company_norm', cs.norm(args.company or '')),
-                         ('category', getattr(args, 'category', None)),
-                         ('source', (getattr(args, 'source', None) or '').strip().lower())):
+    for field, value in (('company_norm', cs.norm(company or '')), ('category', category),
+                         ('source', (source or '').strip().lower())):
         if value:
             filters.append(field + '=?')
             parameters.append(value)
     where = ' WHERE ' + ' AND '.join(filters) if filters else ''
     sql = ('SELECT * FROM company_intel' + where
            + ' ORDER BY published_date DESC, last_seen DESC, intel_key')
-    role = cs.norm(args.role or '')
-    with closing(cs.connect(db_path, root=args.root, read_only=True)) as db:
-        rows = [dict(row) for row in db.execute(sql, parameters) if role in cs.norm(row['role_hint'])]
+    role = cs.norm(role or '')
+    rows = [dict(row) for row in db.execute(sql, parameters) if role in cs.norm(row['role_hint'])]
     for row in rows:
         row['tags'] = json.loads(row['tags'])
     return rows
 
 
-def _brief(args, rows):
+def _brief(company, role, rows):
     groups = {category: [] for category in SECTIONS}
     for row in rows:
         excerpt = ' '.join(row['body'].split())
@@ -465,22 +463,27 @@ def _brief(args, rows):
                                           'trust_level', 'url')}
         item['body_excerpt'] = excerpt
         groups[row['category']].append(item)
-    return {'status': 'ok', 'company': args.company, 'company_norm': cs.norm(args.company),
-            'role': args.role or '', 'notice': NOTICE, 'items': groups,
+    return {'status': 'ok', 'company': company, 'company_norm': cs.norm(company),
+            'role': role or '', 'notice': NOTICE, 'items': groups,
             'counts': {key: len(items) for key, items in groups.items()}}
+
+
+def company_brief(db, company, role=''):
+    rows = _query_intel(db, company, role) if db is not None and cs.norm(company) else []
+    return _brief(company, role, rows)
 
 
 def _md(value):
     flat = ' '.join(value.split())
-    return re.sub(r'([\\\x60*_{}\[\]()#+!.|~])', r'\\\1', html.escape(flat, quote=False))
+    return re.sub(r'([\\\x60*_{}\[\]()#+!.|~=-])', r'\\\1', html.escape(flat, quote=False))
 
 
-def _write_brief(path, brief):
-    lines = ['# ' + _md(brief['company']) + ' · 投前背调与面经', '', brief['notice'], '']
+def brief_sections(brief, heading='##'):
+    lines = [brief['notice'], '']
     if brief['role']:
         lines.extend(['岗位线索 · ' + _md(brief['role']), ''])
-    for category, heading in SECTIONS.items():
-        lines.extend(['## ' + heading, ''])
+    for category, title in SECTIONS.items():
+        lines.extend([heading + ' ' + title, ''])
         for item in brief['items'][category]:
             lines.append('- **' + _md(item['title'] or '（无标题）') + '**')
             labels = [item['source'], item['published_date'] or '日期未注明', item['trust_level']]
@@ -494,6 +497,11 @@ def _write_brief(path, brief):
             lines.append('')
         if not brief['items'][category]:
             lines.extend(['暂无条目。', ''])
+    return lines
+
+
+def _write_brief(path, brief):
+    lines = ['# ' + _md(brief['company']) + ' · 投前背调与面经', '', *brief_sections(brief)]
     try:
         publish_new_file(path, ('\n'.join(lines).rstrip() + '\n').encode('utf-8'))
     except FileExistsError as exc:
@@ -549,10 +557,12 @@ def run(argv=None, *, fetch=None, stdin=None):
     output = _discovery_path(args.output, roles) if args.command == 'export-md' else None
     if output is not None and output.exists():
         raise rc.ConfigError('Markdown 导出路径已存在')
-    rows = _list_intel(args, db_path)
+    with closing(cs.connect(db_path, root=args.root, read_only=True)) as db:
+        rows = _query_intel(db, args.company, args.role, getattr(args, 'category', None),
+                            getattr(args, 'source', None))
     if args.command == 'list':
         return {'status': 'ok', 'count': len(rows), 'items': rows}
-    brief = _brief(args, rows)
+    brief = _brief(args.company, args.role, rows)
     if output is not None:
         _write_brief(output, brief)
         return {'status': 'ok', 'output': str(output), 'counts': brief['counts']}
