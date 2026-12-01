@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Shared read-only HTTP, robots and snapshot helpers for discovery sources."""
 import json
+import os
 import re
 import ssl
 import tempfile
@@ -241,3 +242,21 @@ def snapshot_run(parent, summary):
     finally:
         (run_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=1),
                                              encoding='utf-8')
+
+
+def publish_new_file(path, payload):
+    """Atomically publish bytes without overwriting an existing path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.discovery-', suffix='.tmp',
+                                     delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(payload)
+            file.close()
+            if os.name == 'nt':
+                temporary.rename(path)
+            else:
+                os.link(temporary, path)
+        finally:
+            file.close()
+            temporary.unlink(missing_ok=True)

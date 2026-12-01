@@ -4,17 +4,15 @@ import argparse
 import csv
 import io
 import json
-import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 import candidate_store as cs
 import runtime_config as rc
 from adapters import date_from_timestamp, entry, filter_links, source_id_or_alias
 from discovery_cron import hard_queue
-from scraper_common import clean_text, snapshot_run
+from scraper_common import clean_text, publish_new_file, snapshot_run
 
 ALIASES = {
     'company': ('公司', '企业名称', '企业', 'company name'),
@@ -45,10 +43,9 @@ class _ArgumentParser(argparse.ArgumentParser):
 
 
 def _discovery_path(path, roles):
-    target = roles['discovery_root'] / path
-    if target.anchor.startswith(('\\\\', '//')) or target.is_reserved():
-        raise rc.ConfigError('人工导入只接受本机普通文件路径')
-    return rc.guard_discovery_target(target.resolve(), roles)
+    path = rc.require_local_path(path)
+    resolved = rc.require_local_path((roles['discovery_root'] / path).resolve())
+    return rc.guard_discovery_target(resolved, roles)
 
 
 def _columns(path):
@@ -137,22 +134,10 @@ def _normalize(item, source):
 def _export_feed(path, entries):
     """发布完整文件，已有目标始终保留。"""
     payload = (json.dumps(entries, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.intake-', suffix='.tmp',
-                                     delete=False) as file:
-        temporary = Path(file.name)
-        try:
-            file.write(payload)
-            file.close()
-            if os.name == 'nt':
-                temporary.rename(path)  # Windows rename refuses an existing target.
-            else:
-                os.link(temporary, path)
-        except FileExistsError as exc:
-            raise rc.ConfigError('--export-feed 须使用尚不存在的文件路径') from exc
-        finally:
-            file.close()
-            temporary.unlink(missing_ok=True)
+    try:
+        publish_new_file(path, payload)
+    except FileExistsError as exc:
+        raise rc.ConfigError('--export-feed 须使用尚不存在的文件路径') from exc
 
 
 def run(argv=None, stdin=None):
@@ -179,7 +164,7 @@ def run(argv=None, stdin=None):
     if (metadata and args.format != 'text') or (args.column_map is not None and args.format != 'csv'):
         raise rc.ConfigError('显式岗位字段只用于 text，--column-map 只用于 csv')
 
-    roles = rc.load_roles(args.root)
+    roles = rc.load_roles(args.root, local_only=True)
     db = _discovery_path(args.db, roles)
     parent = _discovery_path(args.snapshot_dir or db.parent / 'discovery', roles)
     input_path = _discovery_path(args.input, roles) if args.input is not None else None

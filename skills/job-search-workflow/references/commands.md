@@ -10,6 +10,7 @@
 | 发现库迁移及候选查询 | `migrate.py --db PATH`、`candidate_store.py --db PATH list / stats`。 |
 | 单次公开抓取 | `offerio_scraper.py --db PATH`。可选查询、城市、页数及发现工作区内的快照路径。 |
 | 手工线索入发现库 | `intake.py --root CONFIG_DIR --db PATH --format FORMAT --source-label LABEL --input PATH`，格式为 `csv`、`json` 或 `text`。也可用 `--stdin`。 |
+| 公司口碑与面经 | `company_intel.py --root CONFIG_DIR --db PATH` 后接 `migrate`、`import`、`fetch-feed`、`list`、`summary` 或 `export-md`。 |
 | 发现管线 | `discovery_cron.py --mode discovery_only --root CONFIG_DIR --db PATH`。未配置发现源时只运行 Offerio。显式选择可加 `--sources offerio,greenhouse_ats,json_feed`。 |
 | 待评分与晋升 | `triage.py --db PATH` 输出筛选结果。新评分需宿主通过 Python 传入评分器。经核对的选项交 `promote.py --db PATH --selections FILE`。 |
 | 合并已晋升岗位 | `bridge_to_live.py --db PATH --allow-live --note NOTE`。NOTE 为该批的用户确认原文。 |
@@ -35,6 +36,27 @@ python skills/job-search-workflow/scripts/intake.py --root CONFIG_DIR --db candi
 - 数据库、输入、列映射、快照和导出路径都在发现根内。相对路径以发现根为基准，原始输入和 `summary.json` 默认写到发现库同级的 `discovery` 子目录，可用 `--snapshot-dir` 指定其他发现根内目录。请提供只含岗位资料的文件。
 - `--dry-run` 生成快照且跳过入库和硬筛。只有显式提供 `--export-feed` 时才额外导出 JSON 数组，导出路径须为新文件。可将该文件填入 `json_feed` 的本地 `path`，空岗位编号继续按岗位字段去重。
 - 入库后清扫过期岗位，摘要包含 `sweep` 和 `stats`。如有 `--run-triage`，清扫后再运行一次纯 Python 硬筛并返回统计。缺少公司、岗位或城市的条目会出现在 `item_errors`。成功时向标准输出写入 JSON 摘要并返回 `0`。失败时向标准错误写入 JSON，配置或护栏拦截返回 `2`，其他失败返回 `1`。
+
+## 公司口碑与面经
+
+把 `--root` 和 `--db` 放在子命令之前。数据库须已存在于发现根内。所有数据路径以发现根为相对路径基准。输入、快照和 Markdown 导出均限发现根内的本机普通文件路径。Markdown 导出必须使用新文件名。
+
+```powershell
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 migrate
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 import --format csv --input inbox/intel.csv --dry-run
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 import --format text --input inbox/interview.txt --company 示例企业 --category interview --source nowcoder --role-hint 质量控制
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 fetch-feed --url https://example.invalid/news.xml --company 示例企业 --dry-run
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 list --company 示例企业 --category interview --source nowcoder
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 summary --company 示例企业 --role 质量控制
+python skills/job-search-workflow/scripts/company_intel.py --root CONFIG_DIR --db candidates.sqlite3 export-md --company 示例企业 --output cards/intel.md
+```
+
+- `migrate` 幂等维护独立的 `company_intel` 表。`migrate --rollback` 会删除该情报表及其数据。
+- `import` 接收 UTF-8 JSON 对象或数组、带中英文表头的 CSV，以及纯文本文件或 `--stdin`。情报至少有 `company`、`category`、`source` 和 `body`。文本中的空行分隔键值头和正文，例如 `公司: 示例企业`、`分类: interview`、`来源: nowcoder` 各占一行。显式字段优先，`--tags` 接受 JSON 字符串数组或逗号分隔文本。
+- 分类为 `interview`、`review_positive`、`review_negative`、`salary_report` 和 `company_news`。人工导入默认 `unverified_community`。官方公告及公开新闻可明确标注为 `official_notice` 或 `public_news`。已知社区来源只使用 `unverified_community`。
+- `fetch-feed` 接收免登录 HTTPS JSON 数组、RSS 或 Atom。RSS 和 Atom 需指定 `--company`。显式 `--source` 优先，其次是 JSON 条目的来源。来源缺省时，JSON 为 `other`，RSS 和 Atom 为 `rss`。可信度由最终来源和命令行决定。社区来源只能使用 `unverified_community`，其他来源默认 `public_news` 或采用显式的 `--trust-level`。拉取先检查 `robots.txt`，XML 禁止 DTD。示例地址需替换为已确认的公开 feed。
+- 导入和成功拉取在发现根的 `discovery/` 保存原始输入及运行摘要，可用 `--snapshot-dir` 指定其他发现根内目录。`import --dry-run` 仅解析和生成快照。`fetch-feed --dry-run` 执行门禁校验、解析和快照落盘，不写入数据库。重复情报按来源与规范化链接更新，缺少链接时用公司、分类、标题和正文计算去重键。
+- `list`、`summary`、`export-md` 都使用只读连接。可用 `--role` 筛岗位线索，摘要和 Markdown 卡附待核实提示。成功的 JSON 写到标准输出并返回 `0`，配置或门禁拦截写到标准错误并返回 `2`，其他失败写到标准错误并返回 `1`。
 
 ## 简历绑定
 

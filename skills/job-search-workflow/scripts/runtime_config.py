@@ -23,7 +23,7 @@ and re-saved credentials before any read or send.
 """
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 DEFAULT_ROOT = Path(os.environ.get('JOB_SEARCH_DATA') or Path.home() / '.local/share/job-search-workflow')
 
@@ -61,14 +61,29 @@ def within(path, root):
     return rp.startswith(os.path.join(rr, ""))
 
 
-def load_roles(root=None):
+def require_local_path(value):
+    """Reject UNC paths and Windows device or alternate-stream names before resolving."""
+    path = Path(value)
+    windows = PureWindowsPath(value)
+    if (str(value).startswith(('\\\\', '//')) or windows.anchor.startswith('\\\\')
+            or any(PureWindowsPath(part).is_reserved() or ':' in part
+                   for part in windows.parts if part != windows.anchor)):
+        raise ConfigError('只允许本机普通文件路径，禁止 UNC 或 Windows 保留名称')
+    return path
+
+
+def load_roles(root=None, *, local_only=False):
     """Load and validate data_roles from preferences.json. Fail-closed.
 
     Returns {'live_root': Path, 'discovery_root': Path}. Both must be declared,
     non-empty, distinct, and neither nested inside the other.
     """
     root = Path(root) if root is not None else DEFAULT_ROOT
+    if local_only:
+        root = require_local_path(require_local_path(root).resolve())
     prefs_path = root / 'preferences.json'
+    if local_only:
+        prefs_path = require_local_path(prefs_path.resolve())
     if not prefs_path.is_file():
         raise ConfigError('missing preferences.json; configure data_roles before any run: ' + str(root))
     roles = (_read_json(prefs_path).get('data_roles') or {})
@@ -78,6 +93,9 @@ def load_roles(root=None):
     if not isinstance(disc, str) or not disc.strip():
         raise ConfigError('data_roles.discovery_root not declared; discovery guard would be unsafe (fail-closed)')
     live, disc = Path(live.strip()), Path(disc.strip())
+    if local_only:
+        live = require_local_path(require_local_path(live).resolve())
+        disc = require_local_path(require_local_path(disc).resolve())
     if same_path(live, disc):
         raise ConfigError('data_roles.live_root and discovery_root must be distinct locations')
     if within(live, disc) or within(disc, live):

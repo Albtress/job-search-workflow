@@ -20,6 +20,7 @@ skills/job-search-workflow/scripts/adapters/json_feed.py
 skills/job-search-workflow/scripts/adapters/offerio.py
 skills/job-search-workflow/scripts/bridge_to_live.py
 skills/job-search-workflow/scripts/candidate_store.py
+skills/job-search-workflow/scripts/company_intel.py
 skills/job-search-workflow/scripts/discovery_cron.py
 skills/job-search-workflow/scripts/intake.py
 skills/job-search-workflow/scripts/mail_reader.py
@@ -39,6 +40,7 @@ skills/job-search-workflow/scripts/web_executor.cjs
 skills/job-search-workflow/scripts/workflow.py
 tests/test_bridge_public.py
 tests/test_candidate_store.py
+tests/test_company_intel.py
 tests/test_cron_outcomes.py
 tests/test_intake.py
 tests/test_mail_public.py

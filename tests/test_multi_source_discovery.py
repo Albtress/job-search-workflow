@@ -340,7 +340,8 @@ class WorkspaceTests(unittest.TestCase):
 class DiscoveryImportTests(unittest.TestCase):
     def test_no_send_path_imports_in_discovery_modules(self):
         files = [SCRIPTS / name for name in ('discovery_cron.py', 'scraper_common.py',
-                                            'offerio_scraper.py', 'source_registry.py', 'intake.py')]
+                                            'offerio_scraper.py', 'source_registry.py', 'intake.py',
+                                            'company_intel.py')]
         files.extend((SCRIPTS / 'adapters').glob('*.py'))
         forbidden = {'submissions', 'mail_transport', 'mail_sent_copy', 'mail_reader', 'web_executor'}
         for path in files:

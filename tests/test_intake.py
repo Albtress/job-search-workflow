@@ -244,6 +244,13 @@ class IntakeTests(unittest.TestCase):
         self.assertFalse((live / 'snapshots').exists())
         self.assertFalse((live / 'feed.json').exists())
 
+    def test_intake_refuses_unc_and_windows_reserved_path_components(self):
+        for path in (r'\\server\share\jobs.json', 'NUL.json', 'AUX/jobs.json', 'jobs.json:stream'):
+            with self.subTest(path=path):
+                with self.assertRaises(rc.ConfigError):
+                    intake.run(self.args('json', '--input', path, '--dry-run'))
+        self.assertFalse((self.discovery / 'discovery').exists())
+
     def test_existing_export_path_is_rejected_without_overwrite(self):
         name = self.write_input('feeds/saved.json', b'[]')
         with self.assertRaises(rc.ConfigError):
