@@ -9,10 +9,16 @@
 | 本机邮件配置 | `submissions.py setup-mail`。交互终端确认端点并输入授权码。 |
 | 发现库迁移及候选查询 | `migrate.py --db PATH`、`candidate_store.py --db PATH list / stats`。 |
 | 单次公开抓取 | `offerio_scraper.py --db PATH`。可选查询、城市、页数及发现工作区内的快照路径。 |
-| 发现管线 | `discovery_cron.py --mode discovery_only --db PATH`。由用户或宿主手动触发。 |
+| 发现管线 | `discovery_cron.py --mode discovery_only --root CONFIG_DIR --db PATH`。未配置发现源时只运行 Offerio。显式选择可加 `--sources offerio,greenhouse_ats,json_feed`。 |
 | 待评分与晋升 | `triage.py --db PATH` 输出筛选结果。新评分需宿主通过 Python 传入评分器。经核对的选项交 `promote.py --db PATH --selections FILE`。 |
 | 合并已晋升岗位 | `bridge_to_live.py --db PATH --allow-live --note NOTE`。NOTE 为该批的用户确认原文。 |
 | 投递结果 | `outcomes.py suggest / confirm / no-response / calibrate / followup`。从本地 JSON 读取回信和投递摘要，在正式库的 `job_outcomes` 记录事件。首次使用需要对正式库执行 `migrate.py --allow-live --db PATH`。 |
+
+## 多源发现运行状态
+
+各源使用独立子进程和超时，运行摘要通过 `sources` 报告每个源的抓取、入库或错误。至少一个源成功时，一轮结束后合并执行一次硬筛。全部成功返回 `0`，部分成功或抓取异常返回 `1`，全部被门禁或熔断拦截返回 `2`，重叠运行跳过返回 `3`。快照与候选库在发现根内。
+
+`cron-state.json` 按源记录连续失败。某源连续至少失败 3 次且首末跨度至少 48 小时后暂停该源。人工核对后，可用 `--sources SOURCE --reset-failures` 重置并重跑指定源。旧版单源失败状态沿用为 Offerio 的状态。
 
 ## 简历绑定
 

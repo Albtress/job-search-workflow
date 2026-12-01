@@ -14,6 +14,10 @@ skills/job-search-workflow/assets/examples.json
 skills/job-search-workflow/assets/preferences.json
 skills/job-search-workflow/references/commands.md
 skills/job-search-workflow/references/preferences.md
+skills/job-search-workflow/scripts/adapters/__init__.py
+skills/job-search-workflow/scripts/adapters/greenhouse_ats.py
+skills/job-search-workflow/scripts/adapters/json_feed.py
+skills/job-search-workflow/scripts/adapters/offerio.py
 skills/job-search-workflow/scripts/bridge_to_live.py
 skills/job-search-workflow/scripts/candidate_store.py
 skills/job-search-workflow/scripts/discovery_cron.py
@@ -26,6 +30,8 @@ skills/job-search-workflow/scripts/outcomes.py
 skills/job-search-workflow/scripts/promote.py
 skills/job-search-workflow/scripts/report.py
 skills/job-search-workflow/scripts/runtime_config.py
+skills/job-search-workflow/scripts/scraper_common.py
+skills/job-search-workflow/scripts/source_registry.py
 skills/job-search-workflow/scripts/submissions.py
 skills/job-search-workflow/scripts/triage.py
 skills/job-search-workflow/scripts/web_executor.cjs
@@ -34,6 +40,7 @@ tests/test_bridge_public.py
 tests/test_candidate_store.py
 tests/test_cron_outcomes.py
 tests/test_mail_public.py
+tests/test_multi_source_discovery.py
 tests/test_offerio_scraper.py
 tests/test_promote_triage.py
 tests/test_runtime_config.py

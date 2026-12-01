@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """纯 Python 发现管线，支持手动触发。
 
-管线：offerio抓取（子进程，超时可控）→去重入库/清扫（抓取器负责）→
+管线：按源抓取（各自子进程和超时）→去重入库/清扫→
 硬门槛triage（纯Python，**不调用任何评分器/LLM**）→待审队列落盘。
 wake_llm 判定：以"通过硬门槛且评估缓存未命中的待评分候选>0"为准
 （复用triage.cache_hit同一缓存语义，含历史遗留未评分与JD/规则更新失配），
@@ -19,7 +19,7 @@ cron本身永不评分、永不投递、永不触碰凭据。
   有旧内容则记录stale_lock_recovered留痕。--lock-timeout仅用于报告旧锁账龄。
   释放=核对本进程持有的句柄与token→持锁期间清空payload→释放OS锁关闭句柄→
   Windows尽力unlink（已被他人重开加锁时系统拒删，不强删）；POSIX不unlink避免inode竞态。
-- 漏跑：cron-state.json 记录 last_success_at；与 --expect-interval-hours 比较得出漏跑窗口，
+- 漏跑：cron-state.json 按源记录 last_success_at；与 --expect-interval-hours 比较得出漏跑窗口，
   如实记录 missed_window_hours。抓取幂等＋id级去重，**不做追赶式补跑**（一轮覆盖当前态）。
 - 超时与失败恢复：scraper子进程 timeout 捕获→本轮失败留痕；连续失败计数＋首末时间跨度，
   ≥3次且跨度≥48h→source_unreachable=true 停止抓取并报告（沿用candidate_store不可达口径），
@@ -30,7 +30,7 @@ cron本身永不评分、永不投递、永不触碰凭据。
 
 --root 指向配置目录。--db、锁、状态和运行产物均位于配置的 discovery_root。
 
-退出码：0成功（含空跑）／2门禁或不可达拦截／3重叠跳过／1其他失败。
+退出码：0全部成功（含空跑）／2门禁或不可达拦截／3重叠跳过／1部分成功或其他失败。
 """
 import argparse
 import json
@@ -46,6 +46,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve()
 import candidate_store as cs
 import runtime_config as rc
+import source_registry as sources
 from workflow import dumps, read, sha
 import triage as tg
 
@@ -55,6 +56,9 @@ UNREACHABLE_MIN_SPAN_HOURS = 48
 DEFAULT_LOCK_TIMEOUT = 1800      # 秒；仅用于旧锁账龄报告（互斥由OS句柄锁保证，不按时间强夺）
 DEFAULT_SCRAPER_TIMEOUT = 600    # 秒；子进程硬超时
 DEFAULT_EXPECT_INTERVAL_HOURS = 24
+FAILURE_DEFAULTS = {'consecutive_failures': 0, 'first_failure_at': None,
+                    'last_failure_at': None, 'source_unreachable': False}
+OFFERIO_STATE_FIELDS = (*FAILURE_DEFAULTS, 'last_success_at', 'reset_at')
 
 
 def now():
@@ -187,27 +191,50 @@ def release_lock(lock_path, token):
 
 def load_state(path):
     path = Path(path)
-    if path.is_file():
-        return json.loads(path.read_text(encoding='utf-8'))
-    return {'consecutive_failures': 0, 'first_failure_at': None, 'last_failure_at': None,
-            'last_success_at': None, 'runs': 0, 'source_unreachable': False}
+    state = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    if 'sources' not in state:
+        state['sources'] = {}
+        if any(key in state for key in OFFERIO_STATE_FIELDS):
+            old_keys = (*OFFERIO_STATE_FIELDS, 'runs', 'last_run_at', 'last_status')
+            state['sources'][sources.DEFAULT_SOURCE] = {key: state[key] for key in old_keys if key in state}
+    return state
 
 
-def scraper_command(args):
-    return [sys.executable, '-B', str(_HERE.with_name('offerio_scraper.py')),
-            '--db', str(args.db), '--root', str(args.root), '--query', args.query, '--job-type', args.job_type,
-            '--max-pages', str(args.max_pages), '--page-size', str(args.page_size)]
+def save_state(path, state):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.cron-state-', suffix='.tmp',
+                                     delete=False, mode='w', encoding='utf-8') as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(state, file, ensure_ascii=False, indent=1)
+            file.close()
+            os.replace(temporary, path)
+        finally:
+            file.close()
+            temporary.unlink(missing_ok=True)
 
 
-def run_scrape(args, runner=None):
+def scraper_command(args, source=sources.DEFAULT_SOURCE):
+    command = [sys.executable, '-B', str(_HERE.with_name('source_registry.py')), '--source', source,
+               '--db', str(args.db), '--root', str(args.root)]
+    if source == sources.DEFAULT_SOURCE:
+        for key in sources.OFFERIO_OPTIONS:
+            value = getattr(args, key)
+            if value is not None:
+                command.extend(['--' + key.replace('_', '-'), str(value)])
+    return command
+
+
+def run_scrape(args, runner=None, source=sources.DEFAULT_SOURCE):
     """子进程运行scraper（真实网络入口在scraper内，含robots门禁/TLS/退避）。
     runner可注入用于离线测试；返回(summary, error)。"""
-    command = scraper_command(args)
+    command = scraper_command(args, source)
     run = runner or (lambda cmd, timeout: subprocess.run(cmd, capture_output=True, timeout=timeout))
     try:
         proc = run(command, args.scraper_timeout)
     except subprocess.TimeoutExpired:
         return None, {'type': 'scraper_timeout', 'timeout_seconds': args.scraper_timeout}
+    except OSError as exc:
+        return None, {'type': 'scraper_failed', 'detail': str(exc)}
     stdout = proc.stdout.decode('utf-8', 'replace')
     stderr = proc.stderr.decode('utf-8', 'replace')
     if proc.returncode == 2:
@@ -215,9 +242,55 @@ def run_scrape(args, runner=None):
     if proc.returncode != 0:
         return None, {'type': 'scraper_failed', 'returncode': proc.returncode, 'detail': stderr.strip()[:500]}
     try:
-        return json.loads(stdout), None
+        summary = json.loads(stdout)
+        if isinstance(summary, dict) and summary.get('source', source) == source:
+            return summary, None
     except ValueError:
-        return None, {'type': 'scraper_output_invalid', 'detail': stdout.strip()[:500]}
+        pass
+    return None, {'type': 'scraper_output_invalid'}
+
+
+def run_one_source(args, runner, source, state):
+    result = {}
+    last_success = state.get('last_success_at')
+    if last_success:
+        try:
+            last = datetime.fromisoformat(last_success)
+            gap = (datetime.now(timezone.utc).astimezone() - last).total_seconds() / 3600
+            result['hours_since_last_success'] = round(gap, 2)
+            if gap > args.expect_interval_hours * 1.5:
+                result['missed_window_hours'] = round(gap - args.expect_interval_hours, 2)
+        except (ValueError, TypeError):
+            result['last_success_unparsed'] = last_success
+    if args.reset_failures:
+        state.update(FAILURE_DEFAULTS, reset_at=now())
+    if state['source_unreachable']:
+        result.update(status='blocked', reason='source_unreachable',
+                      detail='连续失败≥3次且跨度≥48h，须人工核查后 --reset-failures')
+    else:
+        scraped, error = run_scrape(args, runner=runner, source=source)
+        if error:
+            state['consecutive_failures'] += 1
+            state['last_failure_at'] = now()
+            state['first_failure_at'] = state['first_failure_at'] or state['last_failure_at']
+            try:
+                span = (datetime.fromisoformat(state['last_failure_at'])
+                        - datetime.fromisoformat(state['first_failure_at'])).total_seconds() / 3600
+            except (ValueError, TypeError):
+                span = 0
+            state['source_unreachable'] = (state['consecutive_failures'] >= UNREACHABLE_MAX_FAILURES
+                                           and span >= UNREACHABLE_MIN_SPAN_HOURS)
+            result.update(status='failed', error=error)
+        else:
+            state.update(FAILURE_DEFAULTS, last_success_at=now())
+            fields = ('robots', 'pages_fetched', 'items_seen', 'entries_normalized',
+                      'ingest', 'sweep', 'snapshot_dir')
+            result.update(status='ok', scrape={key: scraped.get(key) for key in fields})
+    state.update(runs=state.get('runs', 0) + 1, last_run_at=now(), last_status=result['status'])
+    if result['status'] != 'ok':
+        result.update(consecutive_failures=state['consecutive_failures'],
+                      source_unreachable=state['source_unreachable'])
+    return result
 
 
 def hard_queue(db_path, root, today=None):
@@ -276,10 +349,11 @@ def run(argv=None, runner=None, clock=time.time):
                         help='硬断言：定时入口只允许discovery_only')
     parser.add_argument('--db', type=Path, required=True)
     parser.add_argument('--root', type=Path, required=True, help='配置目录（含 preferences.json）')
-    parser.add_argument('--query', default='')
-    parser.add_argument('--job-type', default='校招', choices=['', '校招', '实习'])
-    parser.add_argument('--max-pages', type=int, default=2)
-    parser.add_argument('--page-size', type=int, default=50)
+    parser.add_argument('--sources', help='逗号分隔的发现源，覆盖 preferences.json')
+    parser.add_argument('--query')
+    parser.add_argument('--job-type', choices=['', '校招', '实习'])
+    parser.add_argument('--max-pages', type=int)
+    parser.add_argument('--page-size', type=int)
     parser.add_argument('--lock-timeout', type=int, default=DEFAULT_LOCK_TIMEOUT)
     parser.add_argument('--scraper-timeout', type=int, default=DEFAULT_SCRAPER_TIMEOUT)
     parser.add_argument('--expect-interval-hours', type=float, default=DEFAULT_EXPECT_INTERVAL_HOURS)
@@ -288,7 +362,8 @@ def run(argv=None, runner=None, clock=time.time):
     # 代码级模式检查（argparse choices之外再验一次，防程序化调用绕过）
     if args.mode != MODE:
         raise ValueError('定时入口只允许 --mode discovery_only，拒绝启动：' + str(args.mode))
-    if args.max_pages < 1 or args.page_size < 1 or args.lock_timeout < 1 or args.scraper_timeout < 1:
+    limits = (args.max_pages, args.page_size, args.lock_timeout, args.scraper_timeout)
+    if any(value is not None and value < 1 for value in limits):
         parser.error('页数/页大小/锁超时/抓取超时须为正数')
 
     args.root = args.root.resolve()
@@ -300,75 +375,70 @@ def run(argv=None, runner=None, clock=time.time):
     lock_path = rc.guard_discovery_target(db_path.parent / 'cron.lock', roles)
     discovery = rc.guard_discovery_target(db_path.parent / 'discovery', roles)
 
+    selected_sources = sources.enabled_sources(args.root, args.sources)
+
     lock_note = acquire_lock(lock_path, args.lock_timeout, clock=clock)
     if lock_note.get('status') == 'skipped_overlap':
         print(json.dumps(lock_note, ensure_ascii=False))
         return 3
     lock_token = lock_note.get('token')   # 只释放自己的锁
-    summary = {'mode': MODE, 'started_at': now(), 'db': str(db_path), 'source': 'offerio'}
+    summary = {'mode': MODE, 'started_at': now(), 'db': str(db_path)}
+    single_source = len(selected_sources) == 1
     if lock_note.get('stale_lock_recovered'):
         summary['lock'] = {k: v for k, v in lock_note.items() if k != 'token'}
-    exit_code = 0
     try:
         state = load_state(state_path)
-        if args.reset_failures:
-            state.update(consecutive_failures=0, first_failure_at=None, last_failure_at=None,
-                         source_unreachable=False, reset_at=now())
         discovery.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix='cron-' + stamp() + '-', dir=discovery))
-        # 漏跑窗口（如实记录，不追赶补跑：幂等去重使一轮覆盖当前态）
-        if state.get('last_success_at'):
-            try:
-                last = datetime.fromisoformat(state['last_success_at'])
-                gap = (datetime.now(timezone.utc).astimezone() - last).total_seconds() / 3600
-                summary['hours_since_last_success'] = round(gap, 2)
-                if gap > args.expect_interval_hours * 1.5:
-                    summary['missed_window_hours'] = round(gap - args.expect_interval_hours, 2)
-            except ValueError:
-                summary['last_success_unparsed'] = state['last_success_at']
-        if state.get('source_unreachable'):
-            summary.update(status='blocked', reason='source_unreachable',
-                           detail='连续失败≥3次且跨度≥48h，须人工核查后 --reset-failures')
-            exit_code = 2
+        scrape_started = datetime.now().astimezone().isoformat(timespec='seconds')
+        results = {}
+        for source in selected_sources:
+            source_state = state['sources'].setdefault(source, {})
+            for key, default in FAILURE_DEFAULTS.items():
+                source_state.setdefault(key, default)
+            results[source] = run_one_source(args, runner, source, source_state)
+        summary['sources'] = results
+        successful = sum(result['status'] == 'ok' for result in results.values())
+        if single_source:
+            source = selected_sources[0]
+            summary.update(source=source, **results[source])
+        elif successful == len(results):
+            summary['status'] = 'ok'
+        elif successful:
+            summary['status'] = 'partial'
         else:
-            scrape_started = datetime.now().astimezone().isoformat(timespec='seconds')
-            scraped, error = run_scrape(args, runner=runner)
-            if error:
-                state['consecutive_failures'] = state.get('consecutive_failures', 0) + 1
-                state['last_failure_at'] = now()
-                if state['consecutive_failures'] == 1 or not state.get('first_failure_at'):
-                    state['first_failure_at'] = state['last_failure_at']
-                span = 0.0
-                try:
-                    span = (datetime.fromisoformat(state['last_failure_at'])
-                            - datetime.fromisoformat(state['first_failure_at'])).total_seconds() / 3600
-                except (ValueError, TypeError):
-                    pass
-                if state['consecutive_failures'] >= UNREACHABLE_MAX_FAILURES and span >= UNREACHABLE_MIN_SPAN_HOURS:
-                    state['source_unreachable'] = True
-                summary.update(status='failed', error=error,
-                               consecutive_failures=state['consecutive_failures'],
-                               source_unreachable=state['source_unreachable'])
-                exit_code = 2 if error['type'] == 'gate_blocked' else 1
-            else:
-                state.update(consecutive_failures=0, first_failure_at=None, last_failure_at=None,
-                             source_unreachable=False, last_success_at=now())
-                queue, stats, pending = hard_queue(db_path, args.root)
-                new_keys = new_candidate_keys(db_path, scrape_started, root=args.root)
-                new_passed = [q for q in queue if q['candidate_key'] in new_keys]
-                (run_dir / 'queue.json').write_text(json.dumps(queue, ensure_ascii=False, indent=1), encoding='utf-8')
-                (run_dir / 'pending.json').write_text(json.dumps(pending, ensure_ascii=False, indent=1), encoding='utf-8')
-                summary.update(status='ok',
-                               scrape={k: scraped.get(k) for k in ('robots', 'pages_fetched', 'items_seen', 'ingest', 'sweep', 'snapshot_dir')},
-                               triage=stats, new_candidates=len(new_keys), new_passed_hard=len(new_passed),
-                               wake_llm=bool(pending), queue_file=str(run_dir / 'queue.json'),
-                               pending_file=str(run_dir / 'pending.json'))
-                if not pending:
-                    summary['quota_note'] = '空跑或无待评分候选（无新增合格或全部缓存命中）：零评分调用、零LLM额度'
-        state['runs'] = state.get('runs', 0) + 1
-        state['last_run_at'] = now()
-        state['last_status'] = summary.get('status')
-        state_path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+            summary['status'] = ('blocked' if all(result['status'] == 'blocked'
+                                                  for result in results.values()) else 'failed')
+
+        if successful == len(results):
+            exit_code = 0
+        elif successful or any(result.get('error', {}).get('type') not in (None, 'gate_blocked')
+                               for result in results.values()):
+            exit_code = 1
+        else:
+            exit_code = 2
+
+        # 保留 Offerio 的旧版顶层字段，按源状态是调度依据。
+        if sources.DEFAULT_SOURCE in state['sources']:
+            offerio_state = state['sources'][sources.DEFAULT_SOURCE]
+            for key in OFFERIO_STATE_FIELDS:
+                if key != 'reset_at' or key in offerio_state:
+                    state[key] = offerio_state.get(key)
+        state.update(runs=state.get('runs', 0) + 1, last_run_at=now(), last_status=summary['status'])
+        save_state(state_path, state)
+
+        # 至少一个源成功时统一硬筛一次。
+        if successful:
+            queue, stats, pending = hard_queue(db_path, args.root)
+            new_keys = new_candidate_keys(db_path, scrape_started, root=args.root)
+            new_passed = [q for q in queue if q['candidate_key'] in new_keys]
+            (run_dir / 'queue.json').write_text(json.dumps(queue, ensure_ascii=False, indent=1), encoding='utf-8')
+            (run_dir / 'pending.json').write_text(json.dumps(pending, ensure_ascii=False, indent=1), encoding='utf-8')
+            summary.update(triage=stats, new_candidates=len(new_keys), new_passed_hard=len(new_passed),
+                           wake_llm=bool(pending), queue_file=str(run_dir / 'queue.json'),
+                           pending_file=str(run_dir / 'pending.json'))
+            if not pending:
+                summary['quota_note'] = '空跑或无待评分候选（无新增合格或全部缓存命中）：零评分调用、零LLM额度'
         (run_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding='utf-8')
         summary['summary_file'] = str(run_dir / 'summary.json')
     finally:

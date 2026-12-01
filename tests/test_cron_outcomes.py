@@ -462,8 +462,9 @@ class OutcomesBase(unittest.TestCase):
         finally:
             conn.close()
 
-    def insert_confirmed(self, job_key, status, days_ago=0):
-        at = (datetime.now(timezone.utc).astimezone() - timedelta(days=days_ago)).isoformat(timespec='seconds')
+    def insert_confirmed(self, job_key, status, days_ago=0, reference=None):
+        reference = reference or datetime.now(timezone.utc).astimezone()
+        at = (reference - timedelta(days=days_ago)).isoformat(timespec='seconds')
         conn = sqlite3.connect(self.db)
         with conn:
             conn.execute('INSERT INTO job_outcomes(job_key,event_type,origin,evidence,suggestion,confirmed_by,confirmed_at,created) '
@@ -552,20 +553,21 @@ class OutcomesReviewV1Tests(OutcomesBase):
 
     def test_no_response_fallback_disclosed(self):
         """无投递时间记录→回退confirmed_at并在basis如实标注。"""
-        self.insert_confirmed('offerio:orphan', 'no_response', days_ago=40)
-        out = oc.calibrate(self.db, self.submitted, root=self.root)
+        reference = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        self.insert_confirmed('offerio:orphan', 'no_response', days_ago=40, reference=reference)
+        out = oc.calibrate(self.db, self.submitted, today=reference.date(), root=self.root)
         self.assertEqual(out['no_response_stale_count'], 1)
-        self.insert_confirmed('offerio:x2', 'no_response', days_ago=0)   # x2投递2026-11-02，未超30天
-        out = oc.calibrate(self.db, self.submitted, root=self.root)
+        self.insert_confirmed('offerio:x2', 'no_response', reference=reference)
+        out = oc.calibrate(self.db, self.submitted, today=reference.date(), root=self.root)
         self.assertEqual(out['no_response_stale_count'], 1)
 
     def test_stale_basis_fields(self):
-        self.insert_confirmed('offerio:stale', 'no_response', days_ago=40)
-        out = oc.calibrate(self.db, self.submitted, today=date(2026, 11, 18), root=self.root)
+        reference = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        self.insert_confirmed('offerio:stale', 'no_response', days_ago=40, reference=reference)
         # 无该岗投递记录→fallback；定量阈值未达，借decided补足后从basis取明细
         for i in range(10):
-            self.insert_confirmed('offerio:j%d' % i, 'rejected')
-        out = oc.calibrate(self.db, self.submitted, today=date(2026, 11, 18), root=self.root)
+            self.insert_confirmed('offerio:j%d' % i, 'rejected', reference=reference)
+        out = oc.calibrate(self.db, self.submitted, today=reference.date(), root=self.root)
         entry = out['quantitative']['basis']['stale_no_response'][0]
         self.assertEqual(entry['basis'], 'confirmed_at_fallback')
         self.assertIn('base', entry)
