@@ -5,8 +5,8 @@ from functools import partial
 from pathlib import Path
 
 import runtime_config as rc
-from adapters import entry, public_json, read_items
-from scraper_common import clean_text, https_url
+from adapters import entry, filter_links, public_json, read_items, source_id_or_alias
+from scraper_common import https_url
 
 SOURCE = 'json_feed'
 
@@ -14,15 +14,13 @@ SOURCE = 'json_feed'
 def normalize_item(item, *, feed):
     if not isinstance(item, dict):
         raise ValueError('条目不是对象')
-    source_id = item.get('source_id')
-    if not (isinstance(source_id, str) or type(source_id) is int) or not clean_text(source_id):
-        source_id = item.get('id')
-    result = entry(SOURCE, dict(item, source_id=source_id))
-    result['source_id'] = feed + ':' + result['source_id']
-    if not result['url'].lower().startswith(('http://', 'https://')):
-        result['url'] = ''
-    if not result['apply_link'].lower().startswith(('http://', 'https://', 'mailto:')):
-        result['apply_link'] = ''
+    source_id = source_id_or_alias(item)
+    # 显式空编号且无有效别名时，保留候选库按岗位字段去重的语义。
+    use_field_key = item.get('source_id') == '' and source_id is None
+    result = entry(SOURCE, dict(item, source_id=source_id), require_source_id=not use_field_key)
+    if result['source_id']:
+        result['source_id'] = feed + ':' + result['source_id']
+    filter_links(result)
     return result
 
 

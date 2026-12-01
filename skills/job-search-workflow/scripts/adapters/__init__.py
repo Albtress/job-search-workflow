@@ -4,6 +4,7 @@ Each declares SOURCE and implements crawl(fetch, options, run_dir, summary, role
 The registry guards paths, supplies the HTTPS fetcher, and owns ingestion.
 """
 import json
+from datetime import datetime
 
 import candidate_store as cs
 from scraper_common import GateError, check_public_url, clean_text, joined
@@ -37,7 +38,7 @@ def read_items(raw, items, normalize, run_dir, summary):
     return entries
 
 
-def entry(source, fields):
+def entry(source, fields, *, require_source_id=True):
     if not isinstance(fields, dict):
         raise ValueError('条目不是对象')
     result = {}
@@ -50,8 +51,38 @@ def entry(source, fields):
         else:
             result[field] = ''
     result['source'] = source
-    for field in ('source_id', 'company', 'title', 'city'):
+    required = ('company', 'title', 'city')
+    if require_source_id:
+        required = ('source_id', *required)
+    for field in required:
         if not result[field]:
             raise ValueError('缺少有效的 ' + field)
     result['content_kind'] = result['content_kind'] or 'text'
     return result
+
+
+def source_id_or_alias(fields):
+    for field in ('source_id', 'id'):
+        value = fields.get(field)
+        if (isinstance(value, str) or type(value) is int) and clean_text(value):
+            return value
+    return None
+
+
+def filter_links(row):
+    """保留候选条目允许的链接协议。"""
+    if not row['url'].lower().startswith(('http://', 'https://')):
+        row['url'] = ''
+    if not row['apply_link'].lower().startswith(('http://', 'https://', 'mailto:')):
+        row['apply_link'] = ''
+
+
+def date_from_timestamp(value):
+    if not isinstance(value, str) or 'T' not in value:
+        return value
+    # Python 3.10 requires an explicit offset for UTC.
+    timestamp = value[:-1] + '+00:00' if value.endswith('Z') else value
+    try:
+        return datetime.fromisoformat(timestamp).date().isoformat()
+    except ValueError:
+        return value

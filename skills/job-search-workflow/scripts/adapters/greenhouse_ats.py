@@ -1,11 +1,10 @@
 """Greenhouse's public Job Board API, one read-only listing per configured board."""
 import html
 import re
-from datetime import datetime
 from functools import partial
 from html.parser import HTMLParser
 
-from adapters import entry, public_json, read_items
+from adapters import date_from_timestamp, entry, public_json, read_items
 from scraper_common import clean_text
 
 SOURCE = 'greenhouse_ats'
@@ -34,17 +33,6 @@ class _Description(HTMLParser):
             self.parts.append(data)
 
 
-def _date_from_timestamp(value):
-    if not isinstance(value, str) or 'T' not in value:
-        return value
-    # Python 3.10 requires an explicit offset for UTC.
-    timestamp = value[:-1] + '+00:00' if value.endswith('Z') else value
-    try:
-        return datetime.fromisoformat(timestamp).date().isoformat()
-    except ValueError:
-        return value
-
-
 def normalize_item(item, *, board, company):
     if not isinstance(item, dict):
         raise ValueError('条目不是对象')
@@ -67,8 +55,8 @@ def normalize_item(item, *, board, company):
     return entry(SOURCE, {
         'source_id': f'{board}:{job_id}', 'company': company, 'title': item.get('title'),
         'city': place.get('name') if isinstance(place, dict) else '', 'url': link, 'apply_link': link,
-        'jd_text': jd, 'update_date': _date_from_timestamp(updated),
-        'deadline': _date_from_timestamp(item.get('application_deadline')),
+        'jd_text': jd, 'update_date': date_from_timestamp(updated),
+        'deadline': date_from_timestamp(item.get('application_deadline')),
     })
 
 

@@ -94,6 +94,15 @@ class NormalizationTests(unittest.TestCase):
         row = json_feed.normalize_item(dict(JSON_JOB, source_id=0), feed='public')
         self.assertEqual(row['source_id'], 'public:0')
 
+    def test_feed_explicit_blank_primary_id_with_empty_alias_uses_field_key(self):
+        for alias in ('', None, ' \t\u200b', False, []):
+            with self.subTest(alias=alias):
+                row = json_feed.normalize_item(dict(JSON_JOB, source_id='', id=alias), feed='public')
+                self.assertEqual(row['source_id'], '')
+                self.assertEqual(row['source'], 'json_feed')
+        row = json_feed.normalize_item(dict(JSON_JOB, source_id='', id=0), feed='public')
+        self.assertEqual(row['source_id'], 'public:0')
+
     def test_feed_url_and_application_protocols(self):
         links = [
             ('http://jobs.example.invalid/11', 'http://jobs.example.invalid/11'),
@@ -331,7 +340,7 @@ class WorkspaceTests(unittest.TestCase):
 class DiscoveryImportTests(unittest.TestCase):
     def test_no_send_path_imports_in_discovery_modules(self):
         files = [SCRIPTS / name for name in ('discovery_cron.py', 'scraper_common.py',
-                                            'offerio_scraper.py', 'source_registry.py')]
+                                            'offerio_scraper.py', 'source_registry.py', 'intake.py')]
         files.extend((SCRIPTS / 'adapters').glob('*.py'))
         forbidden = {'submissions', 'mail_transport', 'mail_sent_copy', 'mail_reader', 'web_executor'}
         for path in files:
