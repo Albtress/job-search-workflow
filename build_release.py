@@ -47,24 +47,41 @@ def read_member(root, name):
     return data.replace(b'\r\n', b'\n')
 
 
-def build(output, root=ROOT):
+SKILL_PREFIX = 'skills/job-search-workflow/'
+SKILL_ROOT_EXTRAS = ('LICENSE', 'DISCLAIMER.md')
+
+
+def build(output, root=ROOT, *, skill_only=False):
     root = root.resolve()
-    contents = [(name, read_member(root, name)) for name in manifest_paths(root)]
+    members = []
+    for name in manifest_paths(root):
+        if skill_only:
+            if name.startswith(SKILL_PREFIX):
+                arcname = name[len(SKILL_PREFIX):]
+            elif name in SKILL_ROOT_EXTRAS:
+                arcname = name
+            else:
+                continue
+        else:
+            arcname = name
+        members.append((arcname, read_member(root, name)))
     with ZipFile(output, 'x', compression=ZIP_STORED) as archive:
-        for name, data in contents:
-            info = ZipInfo(filename=name, date_time=FIXED_TIMESTAMP)
+        for arcname, data in members:
+            info = ZipInfo(filename=arcname, date_time=FIXED_TIMESTAMP)
             info.create_system = 3
             info.external_attr = (stat.S_IFREG | 0o644) << 16
             archive.writestr(info, data)
-    return len(contents)
+    return len(members)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='Path for a new ZIP archive')
+    parser.add_argument('--skill-only', action='store_true',
+                        help='Package only the installable skill directory with SKILL.md at ZIP root')
     args = parser.parse_args()
     try:
-        count = build(args.output)
+        count = build(args.output, skill_only=args.skill_only)
     except (ValueError, OSError) as exc:
         parser.exit(1, str(exc) + '\n')
     print(f'{count} files -> {args.output}')
